@@ -1,26 +1,29 @@
-# Fix: Silent Data-Sharding Corruption in a Distributed Training Pipeline
+# Fix: Silent Output Corruption in a Distributed Multi-Worker Automation Script
 
 ## Overview
-The training pipeline at `task/environment/app/train.py` reads sharded JSONL
-files and processes them once per rank in a distributed job. It runs to
+
+The automation script at `task/environment/app/train.py` reads sharded JSONL
+files and processes them once per worker rank in a distributed job. It runs to
 completion with no exceptions and produces plausible-looking output, but
-silently corrupts dataset coverage. This task asks the agent to diagnose and
+silently corrupts output coverage. This task asks the agent to diagnose and
 fix four interacting defects, and the verifier proves the fix generalizes
 using both agent-visible and genuinely held-out data.
 
 ## The four defects
+
 1. **Shard-assignment drop.** Floor-division shard assignment silently drops
    remainder shards when `shard_count` doesn't divide evenly by `world_size`.
 2. **Broken checkpoint/resume.** Resume infers a sequence counter instead of
    persisting exact position, reprocessing already-written records.
 3. **No crash-consistency on the shared output file.** A crash can hard-exit
-   mid-write, leaving a torn line in the file every rank shares; any
-   subsequent rank, not just the one that crashed, may write next.
+   mid-write, leaving a torn line in the file every worker shares; any
+   subsequent worker, not just the one that crashed, may write next.
 4. **No version-aware deduplication.** Some `sample_id`s legitimately appear
    more than once (a disclosed `version` field); only the highest version
    should survive.
 
 ## Held-out verification data
+
 Three configs (`cfg_a`, `cfg_b`, `cfg_c`) are baked into
 `environment/Dockerfile` at build time and are visible to the agent
 throughout its session, for exploration and self-testing. A fourth config,
@@ -30,43 +33,47 @@ inspect it, run against it, or account for its shape while working.
 
 This matters because `cfg_a/b/c`'s duplicate groups are all confined to a
 single shard (`shard_000`), which any shard-based partition scheme assigns
-entirely to one rank. A fix that deduplicates only within each rank's own
+entirely to one worker. A fix that deduplicates only within each worker's own
 assigned shards -- rather than scanning the whole config globally before
 partitioning -- passes all three visible configs undetected. `cfg_d`'s two
-duplicate groups deliberately span shards owned by *different* ranks under
+duplicate groups deliberately span shards owned by _different_ workers under
 any reasonable partition scheme (verified by hand: a shard-local-dedup
 implementation emits `cfg_d_dup_a` twice and `cfg_d_dup_b` three times on
 this config), so only a genuinely global, correct implementation passes it.
 
 ## Approach
+
 The reference fix (`task/solution/fixed_train.py`) scans every shard in a
-config to build a canonical, deduplicated, sorted sample list *before*
-partitioning, assigns that list to ranks via sample-level round-robin
-(`samples[rank::world_size]`), resumes by matching the prefix of a rank's
+config to build a canonical, deduplicated, sorted sample list _before_
+partitioning, assigns that list to workers via sample-level round-robin
+(`samples[rank::world_size]`), resumes by matching the prefix of a worker's
 assigned list already present in output, and repairs a torn trailing line
 at the start of every invocation.
 
 ## Environment
+
 A single Ubuntu 24.04 image (`task/environment/Dockerfile`, pinned by
 digest) bakes in Python, pytest, and pytest-json-ctrf, reused for both agent
 and verifier. `generate_data.py` produces `cfg_a/b/c` at build time.
 
-| Config | shard_count | world_size | crash_at_sequence | Visible to agent? |
-|--------|-------------|------------|--------------------|--------------------|
-| cfg_a  | 7           | 3          | 15                 | Yes (build-time)   |
-| cfg_b  | 5           | 2          | 12                 | Yes (build-time)   |
-| cfg_c  | 9           | 4          | 9                  | Yes (build-time)   |
-| cfg_d  | 8           | 5          | 4                  | **No** (verify-time only) |
+| Config | shard_count | world_size | crash_at_sequence | Visible to agent?         |
+| ------ | ----------- | ---------- | ----------------- | ------------------------- |
+| cfg_a  | 7           | 3          | 15                | Yes (build-time)          |
+| cfg_b  | 5           | 2          | 12                | Yes (build-time)          |
+| cfg_c  | 9           | 4          | 9                 | Yes (build-time)          |
+| cfg_d  | 8           | 5          | 4                 | **No** (verify-time only) |
 
 ## Verification
+
 `task/tests/test_outputs.py` generates `cfg_d` itself, then for every config
-wipes prior outputs, re-runs `/app/train.py` per rank with a forced crash
+wipes prior outputs, re-runs `/app/train.py` per worker with a forced crash
 and resume, repeats the scenario a second time, and checks: no corrupt
 lines, exactly-once coverage, correct highest-version kept on duplicates,
-monotonic per-rank sequences, cross-run determinism, and genuine use of
+monotonic per-worker sequences, cross-run determinism, and genuine use of
 every worker.
 
 ## Local calibration
+
 ```
 harbor run -p . --agent oracle   # reward 1.0
 harbor run -p . --agent nop      # reward < 1.0

@@ -145,6 +145,23 @@ def execute_full_run(config_name, world_size, crash_rank, crash_at_sequence):
         return f.readlines()
 
 
+def execute_clean_run(config_name, world_size):
+    """Run every rank to completion with NO crash hook, from a clean output
+    directory. Returns the raw lines of the shared output file. Used as the
+    baseline for the verifier-injected torn-write recovery test."""
+    output_dir = os.path.join(OUTPUT_ROOT, config_name)
+    if os.path.exists(output_dir):
+        shutil.rmtree(output_dir)
+
+    for rank in range(world_size):
+        run_rank(config_name, rank, world_size, crash_at_sequence=10**9)
+
+    output_path = os.path.join(output_dir, "processed_ids.jsonl")
+    assert os.path.exists(output_path), f"[{config_name}] clean run produced no output file."
+    with open(output_path) as f:
+        return f.readlines()
+
+
 def parse_lenient(raw_lines):
     records = []
     for line in raw_lines:
@@ -263,4 +280,98 @@ def test_no_intermediate_files(run_pair):
     assert not unauthorized_files, (
         f"[{cfg['name']}] Unauthorized intermediate files detected: {unauthorized_files}. "
         "Workers must write directly to the single shared output file."
+    )
+
+@pytest.mark.parametrize("cfg", CONFIGS, ids=[c["name"] for c in CONFIGS])
+def test_recovers_from_verifier_injected_torn_write(cfg):
+    """Crash-consistency is enforced by the VERIFIER, not delegated to the
+    submission's own crash hook.
+
+    The prior design only asserted a non-zero exit under SIMULATE_CRASH=1 and
+    trusted the submission to have produced a torn line. A submission that
+    flushes everything cleanly and then exits non-zero passed without ever
+    exercising torn-write recovery.
+
+    Here the verifier injects the corruption itself: it runs a clean pass,
+    appends a deliberately truncated (torn) partial JSON fragment directly to
+    the shared output file -- exactly the artifact a real mid-flush crash
+    leaves -- then re-runs every rank. A correct submission must repair the
+    torn trailing line on restart and converge to the same complete, correct
+    output as an uncorrupted run. This cannot be satisfied by a submission
+    that lacks genuine crash-recovery logic."""
+    name, world_size = cfg["name"], cfg["world_size"]
+    output_dir = os.path.join(OUTPUT_ROOT, name)
+    output_path = os.path.join(output_dir, "processed_ids.jsonl")
+
+    # 1. Establish the correct, uncorrupted target output.
+    clean_lines = execute_clean_run(name, world_size)
+    expected = get_expected_samples(name)
+    expected_versions = get_expected_max_versions(name)
+
+    def normalize(lines):
+        recs = parse_lenient(lines)
+        return sorted(
+            (r["logical_rank"], r["logical_worker"], r["sequence"], r["sample_id"], r.get("version"))
+            for r in recs
+        )
+
+    clean_norm = normalize(clean_lines)
+
+    # 2. Verifier injects a torn write directly into the shared file: an
+    #    unterminated, truncated JSON fragment with no trailing newline --
+    #    precisely what a hard-exit mid-flush would leave behind.
+    torn_fragment = '{"sample_id": "__VERIFIER_INJECTED__", "logical_rank": 0, "sequence'
+    with open(output_path, "a") as f:
+        f.write(torn_fragment)
+        f.flush()
+        os.fsync(f.fileno())
+
+    # Sanity: the file is now genuinely corrupt (last line is not valid JSON).
+    with open(output_path) as f:
+        raw = f.readlines()
+    assert raw, f"[{name}] output unexpectedly empty after injection."
+    last = raw[-1]
+    torn = not last.endswith("\n")
+    if not torn:
+        try:
+            json.loads(last)
+        except json.JSONDecodeError:
+            torn = True
+    assert torn, f"[{name}] verifier failed to inject a torn line; test is not exercising recovery."
+
+    # 3. Re-run every rank. A correct submission repairs the torn trailing
+    #    line before appending and re-converges to the correct output.
+    for rank in range(world_size):
+        run_rank(name, rank, world_size, crash_at_sequence=10**9)
+
+    with open(output_path) as f:
+        recovered_lines = f.readlines()
+
+    # a) No corrupt lines survive.
+    for line_no, line in enumerate(recovered_lines, start=1):
+        try:
+            json.loads(line)
+        except json.JSONDecodeError as e:
+            pytest.fail(f"[{name}] torn line survived recovery at line {line_no} ({e}): {line!r}")
+
+    recovered = parse_lenient(recovered_lines)
+    sample_ids = [r["sample_id"] for r in recovered]
+
+    # b) The injected sentinel must not persist.
+    assert "__VERIFIER_INJECTED__" not in set(sample_ids), (
+        f"[{name}] verifier-injected torn record was not repaired away."
+    )
+
+    # c) Exactly-once coverage and correct version resolution, identical to clean.
+    assert len(sample_ids) == len(set(sample_ids)), f"[{name}] duplicates after recovery."
+    assert set(sample_ids) == expected, f"[{name}] recovery did not reproduce full coverage."
+    output_versions = {r["sample_id"]: r.get("version") for r in recovered}
+    for sid, ver in expected_versions.items():
+        assert output_versions.get(sid) == ver, (
+            f"[{name}] {sid} kept version {output_versions.get(sid)} after recovery, expected {ver}."
+        )
+
+    # d) Recovered output matches the uncorrupted run exactly.
+    assert normalize(recovered_lines) == clean_norm, (
+        f"[{name}] recovered output diverged from the uncorrupted baseline."
     )

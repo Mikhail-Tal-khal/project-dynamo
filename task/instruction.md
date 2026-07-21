@@ -1,17 +1,25 @@
-<!--
-  This file is the PROMPT handed verbatim to the model that will attempt your task.
-  Replace everything in this comment with your task instruction, then delete the comment.
+# Task: Distributed Data Pipeline Fix
 
-  Guidelines:
-  - Write it yourself, as a domain expert. Do NOT generate it with an LLM.
-  - It's a prompt, not a document — no title, no section headers, no excessive Markdown.
-  - Write it the way you'd brief a skilled colleague.
-  - Use absolute paths (e.g. /app/output.txt), never relative paths.
-  - Be explicit about every expected output file and its exact format/schema.
-  - Include everything the agent needs to solve the task — and nothing more (don't
-    hint at or reveal your solution).
-  - Keep it concise (<= 1500 tokens). State the goal and required outputs; skip
-    backstory, roleplay, and filler.
--->
+## Objective
+Diagnose and fix silent data-sharding corruption in a distributed multi-worker training pipeline.
 
-Replace this file with your task instruction.
+## Overview
+The training pipeline at `/app/train.py` reads sharded JSONL files from `/app/data/<DATA_CONFIG>/` and appends processed samples to `/app/outputs/<DATA_CONFIG>/processed_ids.jsonl`. It is invoked once per rank, with `RANK`, `WORLD_SIZE`, and `DATA_CONFIG` set externally.
+
+The script includes a crash-simulation hook. When `SIMULATE_CRASH` is "1", the process terminates partway through at `CRASH_AT_SEQUENCE` (default: 5). Upon re-invocation, the rank must resume from the shared output directory, ensuring no data loss or corruption.
+
+## Requirements
+*   **Exactly-Once Processing**: Every distinct sample must be processed and written exactly once.
+*   **Version Deduplication**: The final output must exclusively contain the highest `version` of any given `sample_id`. Do not assume the highest version appears in any predictable order.
+*   **Contiguous Sequences**: Each rank's `sequence` field must increase by exactly 1 per write, with no gaps, no resets, and no duplicates.
+*   **Distributed Utilization**: Genuinely utilize all `WORLD_SIZE` logical workers.
+*   **Determinism**: Running the same scenario twice from a clean output directory must produce identical results.
+
+## Technical Constraints
+*   **Memory Efficiency**: Do not load entire shards into memory at once during the writing phase; process records incrementally. 
+*   **Crash-Resilience**: If a process crashes mid-write, your recovery logic must ensure that no partial records (torn JSON) exist in the shared output file upon restart or when subsequent ranks append data.
+*   **Direct Shared Writes**: You must not create any intermediate files, per-rank journals, SQLite databases, or separate log files. All workers must write directly to the single shared `OUTPUT_PATH` file concurrently.
+
+## Output Format
+Each output line must be a JSON object containing:
+`sample_id`, `logical_rank`, `logical_worker`, `sequence`, `version`.

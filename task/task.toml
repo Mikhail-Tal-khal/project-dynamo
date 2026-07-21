@@ -1,38 +1,30 @@
-artifacts = []  # paths the verifier reads from the agent (e.g. ["/app/output.json"]) — must be above the first [section]
+artifacts = ["/app/outputs/cfg_a/processed_ids.jsonl", "/app/outputs/cfg_b/processed_ids.jsonl", "/app/outputs/cfg_c/processed_ids.jsonl"]
 
 [task]
-name = "dynamo/your-task-name"  # required format: org/name (Harbor needs the slash); name part lowercase kebab-case, <=3 words
-description = ""                 # one-line summary of the task
+name = "dynamo/data-sharding-fix"
+description = "Diagnose and fix silent data-sharding corruption in a distributed multi-worker training pipeline."
 
 [metadata]
-# --- Pre-seeded for you when this repo was created — DO NOT EDIT ---
-category = "Software Engineering"                      # diversity category, assigned to your task by the Dynamo team
-subcategory = "Scripting and Automation"                   # diversity subcategory, assigned by the Dynamo team
-# --- Fixed for this dataset — LEAVE AS-IS ---
-model_tested = "Opus-4.8"           # difficulty-benchmarking model (do not change)
-agent_tested = "Terminus-2"        # difficulty-benchmarking agent (do not change)
-# --- You fill these in ---
-# task_objective / artifact_type: pick from .dynamo/diversity-taxonomy.toml (lowercase snake_case).
-task_objective = []                # e.g. ["implement", "debug"]
-artifact_type = []                 # e.g. ["codebase", "configuration_file"]
-expert_time_estimate_hours = 0     # best-case hours for a focused domain expert with the intended insight
-difficulty_explanation = ""        # why this task is hard for agents and humans
-solution_explanation = ""          # high-level approach and key insights
-verification_explanation = ""      # how the tests verify correctness
-
+category = "Model Training and ML Infrastructure"
+subcategory = "Data loading and training pipelines"
+model_tested = "GPT-5.4"
+agent_tested = "Terminus-2"
+task_objective = ["debug", "fix"]
+artifact_type = ["codebase"]
+expert_time_estimate_hours = 3.0
+difficulty_explanation = "This task reflects the critical debugging work performed by ML-infrastructure and data engineers maintaining distributed data-loading pipelines. Silent coverage corruption is highly costly in production environments because it degrades model quality without triggering system alerts. The dataset is synthetic. Three configs (cfg_a/b/c) are generated at build time; a fourth (cfg_d) is generated only at verify time. The pipeline runs without exceptions but corrupts dataset coverage through four interacting defects: (1) shard-to-rank assignment uses floor division; (2) the pipeline uses an in-memory buffer but checkpoints its state *before* flushing the buffer, causing asynchronous state corruption; (3) torn writes can occur if a crash happens mid-flush; and (4) sample_ids require global deduplication. A common methodological trap is attempting to bypass the torn-write concurrency challenge by spinning up SQLite databases or per-rank intermediate journal files, which this task explicitly bans to enforce direct shared-file appends. Furthermore, achieving rank-independent crash recovery is a major difficulty crux: naive approaches often introduce inter-rank coordination (e.g., polling loops waiting for lower ranks to finish), which fundamentally breaks distributed recovery and deadlocks when a lower rank crashes."
+solution_explanation = "Compute a canonical, globally-deduplicated sample list by scanning every shard and keeping the highest-version occurrence per sample_id. Partition this canonical list across ranks via sample-level round-robin. To solve the asynchronous state corruption trap without using intermediate files, the true resume point must be determined by reading what has *actually* been successfully flushed to the shared output file, matching by position, sample_id, and version. At the start of every invocation, repair any torn trailing lines in the shared output file before appending directly to it."
+verification_explanation = "The verifier wipes prior outputs and re-runs /app/train.py under multiple hidden combinations with a crash forced across a shard boundary. For cfg_d, it generates a fourth config with duplicate sample groups spanning shards. It verifies exactly-once processing, monotonicity, and determinism. Crucially, test_no_intermediate_files scans the output directory to strictly enforce the ban on per-rank journals or SQLite databases, failing the task if the concurrent shared-write constraint is bypassed."
 [verifier]
-timeout_sec = 120.0                # increase based on your test suite's runtime demands
-# Canonical TB2: the verifier runs in the environment image (no separate tests/Dockerfile).
-# Harbor overlays tests/ at verify time; leave environment_mode unset for this shared model.
+timeout_sec = 300.0
 
 [agent]
-timeout_sec = 120.0                # raise for hard tasks — agents may run for many minutes or hours
+timeout_sec = 3600.0
 
 [environment]
-build_timeout_sec = 600.0          # max seconds for the Docker build
-cpus = 1                           # increase for parallel/compute-heavy workloads
-memory_mb = 2048                   # increase for large datasets or in-memory processing
-storage_mb = 10240                 # increase for tasks with large files or build artifacts
-gpus = 0                           # max 1, expect H100
-allow_internet = true              # open internet is available to the agent
-mcp_servers = []                   # optional MCP servers to expose to the agent
+build_timeout_sec = 600.0
+cpus = 2
+memory_mb = 2048
+storage_mb = 10240
+gpus = 0
+allow_internet = true

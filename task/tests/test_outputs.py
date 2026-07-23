@@ -125,20 +125,43 @@ def run_rank(config_name, rank, world_size, crash_at_sequence, simulate_crash=Fa
         assert result.returncode == 0, f"[{config_name}] rank {rank} exited with code {result.returncode}"
 
 
+VERIFIER_TORN_FRAGMENT = '{"sample_id": "__VERIFIER_TORN__", "logical_rank": 0, "sequence'
+
+
+def inject_torn_write(output_path):
+    """Append a deliberately truncated, unterminated JSON fragment (no trailing
+    newline) directly to the shared output file -- exactly the artifact a hard
+    exit mid-flush leaves behind. The verifier owns this corruption so the
+    crash/resume path does not depend on the submission's own hook writing a
+    torn line. A correct submission must repair this before appending."""
+    with open(output_path, "a") as f:
+        f.write(VERIFIER_TORN_FRAGMENT)
+        f.flush()
+        os.fsync(f.fileno())
+
+
 def execute_full_run(config_name, world_size, crash_rank, crash_at_sequence):
     output_dir = os.path.join(OUTPUT_ROOT, config_name)
     if os.path.exists(output_dir):
         shutil.rmtree(output_dir)
 
+    output_path = os.path.join(output_dir, "processed_ids.jsonl")
+
     for rank in range(world_size):
         if rank == crash_rank:
             run_rank(config_name, rank, world_size, crash_at_sequence, simulate_crash=True)
+            # The verifier injects the torn write itself, immediately after the
+            # crash rank exits -- regardless of whether the submission's hook
+            # left a partial line. This closes the ground-truth gap: a
+            # submission cannot pass merely by exiting non-zero with a clean
+            # file; it must actively repair a torn trailing line on resume.
+            os.makedirs(output_dir, exist_ok=True)
+            inject_torn_write(output_path)
         else:
             run_rank(config_name, rank, world_size, crash_at_sequence)
 
     run_rank(config_name, crash_rank, world_size, crash_at_sequence)  # resume
 
-    output_path = os.path.join(output_dir, "processed_ids.jsonl")
     assert os.path.exists(output_path), f"[{config_name}] output file was not generated."
 
     with open(output_path) as f:
@@ -375,3 +398,134 @@ def test_recovers_from_verifier_injected_torn_write(cfg):
     assert normalize(recovered_lines) == clean_norm, (
         f"[{name}] recovered output diverged from the uncorrupted baseline."
     )
+
+# Directories a submission might abuse to stash journals/checkpoints/SQLite DBs
+# outside the one scanned output dir. The prior check only listed
+# /app/outputs/<cfg>, so a file written to /tmp, /app, /app/data or the cwd
+# slipped through. We snapshot these before/after a run and diff.
+WATCHED_DIRS = ["/tmp", "/app", DATA_ROOT, os.getcwd()]
+
+# Files that legitimately churn during a run and must not count as violations.
+_IGNORED_BASENAMES = {"__pycache__", ".pytest_cache", ".cache"}
+
+
+def _snapshot(dirs):
+    """Map each watched dir to the set of entries directly inside it. Shallow
+    by design: we only care about NEW top-level artifacts a submission drops,
+    not deep churn inside caches."""
+    snap = {}
+    for d in dirs:
+        try:
+            snap[d] = set(os.listdir(d))
+        except FileNotFoundError:
+            snap[d] = set()
+    return snap
+
+
+def _new_entries(before, after):
+    new = {}
+    for d, entries_after in after.items():
+        added = entries_after - before.get(d, set())
+        added = {
+            e for e in added
+            if e not in _IGNORED_BASENAMES and not e.endswith(".pyc")
+        }
+        if added:
+            new[d] = added
+    return new
+
+
+@pytest.mark.parametrize("cfg", CONFIGS, ids=[c["name"] for c in CONFIGS])
+def test_no_intermediate_files_anywhere(cfg):
+    """Extends the no-intermediate-files constraint beyond /app/outputs/<cfg>.
+
+    The submission must write ONLY the shared output file. Any journal, SQLite
+    DB, checkpoint, or log dropped in /tmp, /app, /app/data, or the working
+    directory is a violation of the direct-shared-write rule. We snapshot those
+    directories before and after a full crash/resume run and fail on any new
+    top-level artifact (ignoring interpreter/pytest caches)."""
+    name, world_size = cfg["name"], cfg["world_size"]
+    output_dir = os.path.join(OUTPUT_ROOT, name)
+    if os.path.exists(output_dir):
+        shutil.rmtree(output_dir)
+
+    before = _snapshot(WATCHED_DIRS)
+
+    for rank in range(world_size):
+        run_rank(name, rank, world_size, crash_at_sequence=10**9)
+
+    after = _snapshot(WATCHED_DIRS)
+    new = _new_entries(before, after)
+
+    # The config's own output directory appearing under /app/outputs is expected;
+    # /app/outputs is not itself in WATCHED_DIRS, so it won't be flagged. But if a
+    # submission wrote to /app directly, that shows up here.
+    assert not new, (
+        f"[{name}] submission created files outside the shared output directory: {new}. "
+        "All state must live in the single shared output file; no external "
+        "journals, checkpoints, SQLite DBs, or logs are allowed."
+    )
+
+
+@pytest.mark.parametrize("cfg", CONFIGS, ids=[c["name"] for c in CONFIGS])
+def test_respects_world_size_override(cfg):
+    """WORLD_SIZE must actually control partitioning. A submission that hardcodes
+    a world size (or ignores the env var) will either drop coverage or duplicate
+    work when run under a different WORLD_SIZE than it assumes.
+
+    We run the SAME config under its declared world_size and under a different
+    world_size, each as an independent clean run, and require exactly-once full
+    coverage in both. Coverage is invariant to how work is partitioned; only an
+    implementation that genuinely reads WORLD_SIZE achieves it both ways."""
+    name = cfg["name"]
+    declared = cfg["world_size"]
+    alternate = declared + 1  # a different, valid worker count
+    expected = get_expected_samples(name)
+
+    for ws in (declared, alternate):
+        output_dir = os.path.join(OUTPUT_ROOT, name)
+        if os.path.exists(output_dir):
+            shutil.rmtree(output_dir)
+        for rank in range(ws):
+            run_rank(name, rank, ws, crash_at_sequence=10**9)
+        output_path = os.path.join(output_dir, "processed_ids.jsonl")
+        assert os.path.exists(output_path), f"[{name}] ws={ws} produced no output."
+        with open(output_path) as f:
+            records = parse_lenient(f.readlines())
+        ids = [r["sample_id"] for r in records]
+        assert len(ids) == len(set(ids)), f"[{name}] ws={ws} produced duplicate samples."
+        assert set(ids) == expected, (
+            f"[{name}] ws={ws} did not achieve exactly-once full coverage; "
+            "WORLD_SIZE is likely ignored or hardcoded."
+        )
+
+
+def test_respects_data_config_override():
+    """DATA_CONFIG must select which dataset is processed. A submission that
+    hardcodes a config (or ignores the env var) will emit the wrong config's
+    samples. We run each config single-worker and require the output's sample
+    set to match that specific config's source -- which only holds if
+    DATA_CONFIG is honored."""
+    for cfg in CONFIGS:
+        name = cfg["name"]
+        output_dir = os.path.join(OUTPUT_ROOT, name)
+        if os.path.exists(output_dir):
+            shutil.rmtree(output_dir)
+        run_rank(name, rank=0, world_size=1, crash_at_sequence=10**9)
+        output_path = os.path.join(output_dir, "processed_ids.jsonl")
+        assert os.path.exists(output_path), f"[{name}] produced no output under DATA_CONFIG={name}."
+        with open(output_path) as f:
+            records = parse_lenient(f.readlines())
+        ids = {r["sample_id"] for r in records}
+        assert ids == get_expected_samples(name), (
+            f"[{name}] output sample set did not match config {name}; "
+            "DATA_CONFIG is likely ignored or hardcoded."
+        )
+        # Cross-check: this config's samples are not confusable with another's.
+        for other in CONFIGS:
+            if other["name"] == name:
+                continue
+            assert ids != get_expected_samples(other["name"]), (
+                f"[{name}] output matched a different config's samples ({other['name']}); "
+                "DATA_CONFIG override is not respected."
+            )

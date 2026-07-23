@@ -2,12 +2,12 @@
 
 ## Overview
 
-The automation script at `task/environment/app/train.py` reads sharded JSONL
-files and processes them once per worker rank in a distributed job. It runs to
-completion with no exceptions and produces plausible-looking output, but
-silently corrupts output coverage. This task asks the agent to diagnose and
-fix four interacting defects, and the verifier proves the fix generalizes
-using both agent-visible and genuinely held-out data.
+The multi-worker processing script at `task/environment/app/train.py` reads
+sharded JSONL files and processes them once per worker rank in a distributed
+job. It runs to completion with no exceptions and produces plausible-looking
+output, but silently corrupts output coverage. This task asks the agent to
+diagnose and fix four interacting defects, and the verifier proves the fix
+generalizes using both agent-visible and genuinely held-out data.
 
 ## The four defects
 
@@ -66,11 +66,48 @@ and verifier. `generate_data.py` produces `cfg_a/b/c` at build time.
 ## Verification
 
 `task/tests/test_outputs.py` generates `cfg_d` itself, then for every config
-wipes prior outputs, re-runs `/app/train.py` per worker with a forced crash
-and resume, repeats the scenario a second time, and checks: no corrupt
-lines, exactly-once coverage, correct highest-version kept on duplicates,
-monotonic per-worker sequences, cross-run determinism, and genuine use of
-every worker.
+wipes prior outputs, re-runs `/app/train.py` per worker, repeats each
+scenario a second time, and checks the output against the following.
+
+**Crash-consistency is enforced by the verifier, not delegated to the
+submission.** During the crash/resume sequence the verifier appends a
+deliberately truncated, unterminated JSON fragment -- with no trailing
+newline -- directly to the shared output file itself, immediately after the
+crash worker exits. This is exactly the artifact a hard-exit mid-flush
+leaves behind, and it is injected regardless of whether the submission's own
+crash hook wrote anything. A submission cannot pass merely by exiting
+non-zero with a clean file; it must actively repair the torn trailing line
+before appending on resume. A dedicated test
+(`test_recovers_from_verifier_injected_torn_write`) exercises the same
+recovery in isolation and requires the recovered output to match an
+uncorrupted baseline exactly.
+
+The suite checks:
+
+- **No corrupt lines** -- every line in the shared output is complete,
+  parseable JSON, including after verifier-injected torn writes.
+- **Exactly-once coverage** -- every distinct `sample_id` appears once, no
+  duplicates and no gaps, computed globally across the whole config.
+- **Highest-version resolution** -- duplicate `sample_id`s keep the highest
+  `version`, never first- or last-seen, and never scoped to a single worker.
+- **Monotonic per-worker sequences** -- each worker's `sequence` increments
+  by exactly 1 across the crash/resume boundary.
+- **Cross-run determinism** -- repeating an identical scenario from a clean
+  state yields identical normalized output.
+- **Genuine multi-worker use** -- every `world_size` worker contributes.
+- **No intermediate files, anywhere** -- beyond scanning
+  `/app/outputs/<cfg>`, the verifier snapshots `/tmp`, `/app`, `/app/data`,
+  and the working directory before and after a run and fails on any new
+  journal, checkpoint, SQLite DB, or log written outside the single shared
+  output file (`test_no_intermediate_files_anywhere`).
+- **`WORLD_SIZE` is honored** -- each config runs under its declared worker
+  count and under a different one, requiring exactly-once full coverage both
+  ways, so a hardcoded or ignored `WORLD_SIZE` fails
+  (`test_respects_world_size_override`).
+- **`DATA_CONFIG` is honored** -- each config's output sample set must match
+  that specific config and be distinguishable from every other, so a
+  hardcoded or ignored `DATA_CONFIG` fails
+  (`test_respects_data_config_override`).
 
 ## Local calibration
 
@@ -78,3 +115,6 @@ every worker.
 harbor run -p . --agent oracle   # reward 1.0
 harbor run -p . --agent nop      # reward < 1.0
 ```
+
+The reference solution passes the full suite; the unfixed baseline fails the
+coverage, crash-recovery, and `WORLD_SIZE` checks.
